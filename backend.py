@@ -20,6 +20,7 @@ else:
             import cupy as cp
             cp.cuda.runtime.getDeviceCount()        # fails without a driver or GPU
             cp.zeros(1).sum()                       # fails if the CUDA libraries are broken
+            cp.cuda.compiler.compile_using_nvrtc('extern "C" __global__ void k() {}')   # fails if the CUDA compiler is missing
             xp, GPU = cp, True
         except Exception:
             pass
