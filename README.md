@@ -18,8 +18,9 @@ The code runs on NumPy. If CuPy is installed and an NVIDIA GPU is present, it ru
 | Problem | Notebook | Task |
 |---|---|---|
 | Robot (unicycle, 3 states) | [robot.ipynb](robot.ipynb) | Reach R1 or R2, then R3, never touch R4 |
+| Rooms (ring of N rooms, N states) | [rooms.ipynb](rooms.ipynb) | Keep every room in [17, 22] °C forever |
 
-Each notebook builds the abstraction, synthesizes the controller and simulates one run.
+Each notebook builds the abstraction, synthesizes the controller and simulates one run. The rooms code is standalone (NumPy only): it uses a one-room table instead of `core/`.
 
 ## Layout
 
@@ -32,3 +33,4 @@ Each notebook builds the abstraction, synthesizes the controller and simulates o
 | `core/product.py` | Region labels, product with the task automaton |
 | `core/sim.py` | Closed-loop simulation |
 | `problems/robot.py` | Robot dynamics, regions, task automaton |
+| `problems/rooms.py` | Rooms dynamics, one-room table, safety controller |
