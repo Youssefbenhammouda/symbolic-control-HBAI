@@ -5,7 +5,7 @@ corners of its (left, own, right) cells. One table of 3 x n^3 entries covers eve
 """
 import numpy as np
 
-N = 50                    # number of rooms
+N = 2_000_000                    # number of rooms
 T_E = -1.0                # outside temperature
 T_H = 50.0                # heater temperature
 ALPHA = 0.45              # heat exchange between neighbouring rooms
@@ -18,6 +18,9 @@ n = 10                    # cells per room
 WIDTH = (HIGH - LOW) / n  # 0.5 degree per cell
 MARGIN = 1e-9             # outward widening of boxes before indexing
 
+SMALL = np.uint8          # cell and heater level indices: 1 byte per room instead of 8
+assert n <= 256 and len(LEVELS) <= 256, "indices no longer fit in SMALL"
+
 
 def f(x, u):
     """One step of the ring. x: (m, N) temperatures, u: (m, N) or (N,) heater levels. Returns (m, N).
@@ -25,9 +28,15 @@ def f(x, u):
     T_i' = T_i + ALPHA*(T_{i+1} + T_{i-1} - 2*T_i) + BETA*(T_E - T_i) + GAMMA*(T_H - T_i)*u_i, room N next to room 1.
     """
     x = np.asarray(x, dtype=np.float64)
-    right = np.roll(x, -1, axis=-1)   # T_{i+1}
-    left = np.roll(x, 1, axis=-1)     # T_{i-1}
-    return x + ALPHA * (right + left - 2 * x) + BETA * (T_E - x) + GAMMA * (T_H - x) * np.asarray(u)
+    # Same formula with the T_i terms grouped, built in place: with millions of rooms every
+    # temporary is a full copy of x.
+    new = np.roll(x, -1, axis=-1)                    # T_{i+1}
+    new += np.roll(x, 1, axis=-1)                    # + T_{i-1}
+    new *= ALPHA
+    new += (1 - 2 * ALPHA - BETA) * x
+    new += BETA * T_E
+    new += GAMMA * (T_H - x) * np.asarray(u)
+    return new
 
 
 def f_middle_room(left, own, right, u):
@@ -58,16 +67,27 @@ def one_room_table():
 def controller(leaves):
     """Safety controller: h[left, own, right] = first heater level index that keeps the room in [LOW, HIGH]."""
     assert not leaves.all(axis=0).any(), "some cell triple has no safe heater level"
-    return np.argmin(leaves, axis=0)
+    return np.argmin(leaves, axis=0).astype(SMALL)
 
 
 def to_cells(x):
     """Cell index 0 .. n-1 of every room. x: (..., N) temperatures."""
-    return np.clip(np.floor((np.asarray(x) - LOW) / WIDTH), 0, n - 1).astype(np.int64)
+    cells = np.asarray(x) - LOW        # float copy of x, then reused in place
+    cells /= WIDTH
+    np.floor(cells, out=cells)
+    np.clip(cells, 0, n - 1, out=cells)
+    return cells.astype(SMALL)
 
 
 def command(h, cells):
     """Heater level index of every room. cells: (..., N) cell indices."""
+    out = np.empty(cells.shape, h.dtype)
+    # interior rooms: left, own and right are views of cells, no copy
+    out[..., 1:-1] = h[cells[..., :-2], cells[..., 1:-1], cells[..., 2:]]
+    # the ring closes: room 1 is next to room N
+    out[..., 0] = h[cells[..., -1], cells[..., 0], cells[..., 1]]
+    out[..., -1] = h[cells[..., -2], cells[..., -1], cells[..., 0]]
+    return out
     right = np.roll(cells, -1, axis=-1)
     left = np.roll(cells, 1, axis=-1)
     return h[left, cells, right]
