@@ -5,7 +5,7 @@ corners of its (left, own, right) cells. One table of 3 x n^3 entries covers eve
 """
 import numpy as np
 
-N = 2_000_000                    # number of rooms
+N = 100_000_000                    # number of rooms
 T_E = -1.0                # outside temperature
 T_H = 50.0                # heater temperature
 ALPHA = 0.45              # heat exchange between neighbouring rooms
