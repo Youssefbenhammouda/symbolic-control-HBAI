@@ -11,13 +11,10 @@ a command is one heater level per room, so there are 3^N commands.
 3. Controller: H(cell) = every safe command (Theorem 2), the maximal safety controller.
    Rotating the ring or reversing it maps H(cell) to H(moved cell), with the commands moved the same way:
    every room has the same f, and f is symmetric in T_{i-1} and T_{i+1}. So H is stored only for the
-   smallest cell of each class, about n^N / (2N) cells instead of n^N.
+   smallest cell of each class, about n^N / (2N) cells instead of n^N. class_keys finds these cells with
+   Sawada's bracelet algorithm, compiled by Numba.
    Many classes have exactly the same row of safe commands, so maximal_table stores each distinct row once
    and, per class, only the number of its row (2 bytes instead of 3^N bits).
-4. One command per cell (rooms-maximal-safety-optimized-1-command-perCell.ipynb): first_safe_command scans
-   the commands in id order and stops at the first safe one; first_safe_table stores it for every class
-   (packed: 2 bytes per class up to N = 10, 3 bytes for N = 11), with the keys in buckets (2 bytes per key);
-   first_safe_lookup reads it for any cell.
 
 Ids: a cell id is its cell indices in base n, room 1 first (rooms_naive order, without the outside cell 0).
 A command id is its level indices in base 3, room 1 first (rooms_naive.U order). Comparing two ids
@@ -38,10 +35,9 @@ N_U = len(LEVELS)         # heater levels per room
 CHUNK = 4096              # classes per chunk when building H, to bound memory
 CHUNK_CELLS = 1 << 20     # classes per chunk when counting over a table, to bound memory
 SUFFIX = 4                # last digits of a key stored per class (2 bytes); the first digits are its bucket
-THREADS = max(1, int(os.environ.get("SYMBOLIC_THREADS", os.cpu_count() or 1))-1)   # chunks run at once; 1 = no threads
+THREADS = max(1, int(os.environ.get("SYMBOLIC_THREADS", os.cpu_count() or 1)) - 1)   # chunks run at once; 1 = no threads
 SPLIT = 5                 # digits of the prefixes handed to the threads
 WAVE_PER_THREAD = 8       # prefixes run at once per thread; their buffers are the only temporary memory
-CHUNK_KEYS = 1 << 18      # keys per chunk when computing their values, to bound memory
 
 
 def to_digits(ids, base):
@@ -101,20 +97,6 @@ def canonical(ids):
     return rep, order
 
 
-def classes():
-    """(K,) sorted ids of the smallest cell of every class: the cells H is stored for.
-
-    Rebuilt from the keys of class_keys(): id = bucket * n^S + suffix. Meant for small N (tests, the
-    maximal controller); at N = 11 the 4.5e9 ids would take 36 GB, so use the keys there.
-    """
-    starts, suffix = class_keys()
-    ids = np.empty(len(suffix), dtype=np.int64)
-    for lo in range(0, len(suffix), CHUNK_KEYS):          # by chunks: no big temporary array
-        hi = min(lo + CHUNK_KEYS, len(suffix))
-        ids[lo:hi] = key_ids(starts, suffix, lo, hi)
-    return ids
-
-
 def class_count():
     """Number of classes: bracelets of N digits in base n (Burnside's lemma)."""
     phi = lambda d: sum(1 for k in range(1, d + 1) if gcd(k, d) == 1)
@@ -135,11 +117,11 @@ def check_rev(a, t, i):
 
 
 @njit
-def gen(a, t, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S):
+def gen(a, t, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S):
     """Sawada's GenBracelets. a[1 .. t-1] is the prefix; p, r, u, v, RS are the algorithm's state.
 
     stop: when t == stop, the state is saved in st_a / st_par instead of going on (used to split the work).
-    count[0]: classes found. fill: also write their last S digits in suffix[base + ...] and count their bucket.
+    count[0]: classes found. Their last S digits go in suffix[base + ...] and their bucket is counted.
     """
     if t == stop:
         i = st_n[0]
@@ -154,15 +136,14 @@ def gen(a, t, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base,
             RS = True
     if t > n:
         if (not RS) and n % p == 0:                 # a bracelet: one class
-            if fill:
-                low = 0
-                for i in range(n - S + 1, n + 1):   # last S digits
-                    low = low * k + a[i]
-                bucket = 0
-                for i in range(1, n - S + 1):       # first n - S digits
-                    bucket = bucket * k + a[i]
-                suffix[base + count[0]] = low
-                bucket_count[bucket + 1] += 1
+            low = 0
+            for i in range(n - S + 1, n + 1):       # last S digits
+                low = low * k + a[i]
+            bucket = 0
+            for i in range(1, n - S + 1):           # first n - S digits
+                bucket = bucket * k + a[i]
+            suffix[base + count[0]] = low
+            bucket_count[bucket + 1] += 1
             count[0] += 1
         return
     a[t] = a[t - p]
@@ -177,19 +158,19 @@ def gen(a, t, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base,
     elif u == v:
         rev = check_rev(a, t, u)
         if rev == 0:
-            gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+            gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S)
         elif rev == 1:
-            gen(a, t + 1, p, t, u, v, False, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+            gen(a, t + 1, p, t, u, v, False, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S)
     else:
-        gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+        gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S)
     if u == t:
         u -= 1
     for j in range(a[t - p] + 1, k):
         a[t] = j
         if t == 1:
-            gen(a, t + 1, t, r, 1, 1, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+            gen(a, t + 1, t, r, 1, 1, RS, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S)
         else:
-            gen(a, t + 1, t, r, u, 0, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+            gen(a, t + 1, t, r, u, 0, RS, n, k, stop, st_a, st_par, st_n, count, base, suffix, bucket_count, S)
 
 
 @njit
@@ -200,7 +181,7 @@ def prefixes(n, k, split):
     st_n = np.zeros(1, dtype=np.int64)
     a = np.zeros(n + 2, dtype=np.int64)
     nothing = np.zeros(1, dtype=np.int64)
-    gen(a, 1, 1, 1, 0, 0, False, n, k, split + 1, st_a, st_par, st_n, nothing, False, 0,
+    gen(a, 1, 1, 1, 0, 0, False, n, k, split + 1, st_a, st_par, st_n, nothing, 0,
         np.zeros(1, dtype=np.uint16), nothing, 0)
     return st_a[:st_n[0]], st_par[:st_n[0]]
 
@@ -221,7 +202,7 @@ def run_wave(n, k, split, st_a, st_par, first, last, cap, buf, counts, starts, S
         unused_par = np.zeros((1, 5), dtype=np.int64)
         unused_n = np.zeros(1, dtype=np.int64)
         gen(a, split + 1, st_par[i, 0], st_par[i, 1], st_par[i, 2], st_par[i, 3], st_par[i, 4] != 0, n, k, -1,
-            unused_a, unused_par, unused_n, count, True, np.int64(j) * cap, buf, starts, S)
+            unused_a, unused_par, unused_n, count, np.int64(j) * cap, buf, starts, S)
         counts[j] = count[0]
 
 
@@ -250,7 +231,6 @@ def class_keys():
     Returns:
         starts: (n^(N-S) + 1,) int64; the classes of bucket b are at positions starts[b] .. starts[b+1] - 1.
         suffix: (K,) uint16, last S = min(SUFFIX, N) digits of each class's smallest cell.
-        Same as the first two results of first_safe_table.
     """
     S = min(SUFFIX, N)
     split = min(SPLIT, N - S)                              # a bucket never spans two prefixes
@@ -279,12 +259,20 @@ def class_keys():
     return starts, suffix
 
 
+def key_ids(starts, suffix, lo, hi):
+    """Ids of the classes at positions lo .. hi-1 of the keys (starts, suffix)."""
+    S = min(SUFFIX, N)
+    # bucket b holds positions starts[b] .. starts[b+1]-1; side="right" also skips the empty buckets
+    bucket = np.searchsorted(starts, np.arange(lo, hi), side="right") - 1
+    return bucket * n ** S + suffix[lo:hi]
+
+
 def maximal_controller(leaves, ids):
     """H(cell) for the given cells: every command that keeps every room in [LOW, HIGH] (Theorem 2).
 
     Args:
         leaves: (3, n, n, n) from rooms.one_room_table(); leaves[level, left, own, right].
-        ids: (K,) cell ids, usually classes().
+        ids: (K,) cell ids.
 
     Returns:
         (K, ceil(3^N / 8)) uint8: row k holds the 3^N bits of H(ids[k]), 8 per byte. Bit c is set when
@@ -390,7 +378,7 @@ def maximal_table(leaves):
     Many classes have exactly the same safe commands, so a class keeps only the number of its row (2 bytes)
     instead of the row itself (3^N bits). Two classes have the same row when their rooms have the same safe
     sets (bucket_words). The keys come from class_keys() (one pass of Sawada's bracelet algorithm), stored
-    in buckets as in first_safe_table. The classes are then taken by chunks of buckets, in compiled code:
+    in buckets: 2 bytes per key instead of 8. The classes are then taken by chunks of buckets, in compiled code:
     bucket_words computes their safe-set words on the threads and number_rows gives them their row numbers.
 
     Args:
@@ -427,7 +415,7 @@ def class_positions(starts, suffix, ids):
     """Position of the class of each cell in a table with the keys in buckets.
 
     Args:
-        starts, suffix: from maximal_table or first_safe_table.
+        starts, suffix: from maximal_table.
         ids: (m,) cell ids.
 
     Returns:
@@ -466,115 +454,3 @@ def classes_per_row(index, n_rows):
     """(n_rows,) number of classes that use each row, counted by chunks: no big temporary array."""
     return sum(np.bincount(index[start:start + CHUNK_CELLS], minlength=n_rows)
                for start in range(0, len(index), CHUNK_CELLS))
-
-
-def first_safe_command(leaves, ids):
-    """First safe command (lowest id) of each cell: scan the commands in id order, stop at the first safe one.
-
-    When a command fails because room i can leave [LOW, HIGH], every next command with the same levels for
-    rooms 1..i fails in room i too, so the scan jumps over all of them at once.
-
-    Args:
-        leaves: (3, n, n, n) from rooms.one_room_table().
-        ids: (m,) cell ids.
-
-    Returns:
-        (m,) command ids; 3^N (one past the last command) where no command is safe.
-    """
-    safe = ~leaves
-    cells = to_digits(ids, n)                                  # (m, N) cell index of each room
-    left, right = np.roll(cells, 1, axis=1), np.roll(cells, -1, axis=1)   # room N is next to room 1
-    step = N_U ** np.arange(N - 1, -1, -1)                     # id step of one level up in each room
-    command = np.zeros(len(cells), dtype=np.int64)             # every cell starts at command 0
-    todo = np.arange(len(cells))                               # cells still scanning
-    while todo.size:
-        levels = to_digits(command[todo], N_U)                 # (k, N) level of each room in the command
-        ok = safe[levels, left[todo], cells[todo], right[todo]]   # (k, N) room stays in [LOW, HIGH]
-        found = ok.all(axis=1)                                 # every room safe: first safe command found
-        todo, ok = todo[~found], ok[~found]
-        first_bad = np.argmin(ok, axis=1)                      # first room that can leave
-        jump = step[first_bad]
-        command[todo] = (command[todo] // jump + 1) * jump     # next command with a higher level in that room
-        todo = todo[command[todo] < N_U ** N]                  # past the last command: none is safe
-    return command
-
-
-def command_bytes():
-    """Bytes per stored command: just enough for the ids 0 .. 3^N (3^N = no safe command). 2 for N <= 10, 3 for N = 11."""
-    return ((N_U ** N).bit_length() + 7) // 8
-
-
-def pack_commands(c):
-    """Command ids (m,) -> (m, command_bytes()) uint8: the low bytes of each id, little-endian."""
-    return np.asarray(c, dtype="<u4").view(np.uint8).reshape(-1, 4)[:, :command_bytes()]
-
-
-def unpack_commands(packed):
-    """(m, command_bytes()) uint8 -> (m,) int64 command ids."""
-    full = np.zeros((len(packed), 4), dtype=np.uint8)          # high bytes are 0
-    full[:, :packed.shape[1]] = packed
-    return full.view("<u4").ravel().astype(np.int64)
-
-
-def classes_without_safe_command(commands):
-    """Number of stored commands equal to 3^N (no safe command), read by chunks: no big temporary array."""
-    return sum(int(np.count_nonzero(unpack_commands(commands[start:start + CHUNK_CELLS]) >= N_U ** N))
-               for start in range(0, len(commands), CHUNK_CELLS))
-
-
-def key_ids(starts, suffix, lo, hi):
-    """Ids of the classes at positions lo .. hi-1 of the keys (starts, suffix)."""
-    S = min(SUFFIX, N)
-    # bucket b holds positions starts[b] .. starts[b+1]-1; side="right" also skips the empty buckets
-    bucket = np.searchsorted(starts, np.arange(lo, hi), side="right") - 1
-    return bucket * n ** S + suffix[lo:hi]
-
-
-def first_safe_table(leaves):
-    """First safe command of every class, with the keys (stored cells) stored in buckets.
-
-    The keys come from class_keys() (one pass of Sawada's algorithm): they are sorted, grouped by their first
-    N - S digits (the bucket), and only their last S = min(SUFFIX, N) digits are kept: 2 bytes per class
-    instead of 8. The command of each class is then computed by chunks of keys, on the threads.
-
-    Args:
-        leaves: (3, n, n, n) from rooms.one_room_table().
-
-    Returns:
-        starts: (n^(N-S) + 1,) int64; the classes of bucket b are at positions starts[b] .. starts[b+1] - 1.
-        suffix: (K,) uint16, last S digits of each stored cell.
-        commands: (K, command_bytes()) uint8, first safe command of each stored cell packed by pack_commands
-            (3^N where none is safe): 2 bytes per class up to N = 10, 3 bytes for N = 11.
-    """
-    starts, suffix = class_keys()
-    commands = np.empty((len(suffix), command_bytes()), dtype=np.uint8)
-
-    def chunk(lo):
-        """Commands of the classes at positions lo .. lo + CHUNK_KEYS - 1."""
-        hi = min(lo + CHUNK_KEYS, len(suffix))
-        commands[lo:hi] = pack_commands(first_safe_command(leaves, key_ids(starts, suffix, lo, hi)))
-
-    # the chunks are independent and each writes its own rows of commands
-    with ThreadPoolExecutor(THREADS) as pool:
-        list(pool.map(chunk, range(0, len(suffix), CHUNK_KEYS)))   # list() re-raises a chunk's error
-    return starts, suffix, commands
-
-
-def first_safe_lookup(table, ids):
-    """First safe command of any cells, read from their class and moved back to the cell's room order.
-
-    Args:
-        table: (starts, suffix, commands) from first_safe_table.
-        ids: (m,) cell ids.
-
-    Returns:
-        (m,) command ids, 3^N where none is safe.
-    """
-    starts, suffix, commands = table
-    pos, order = class_positions(starts, suffix, ids)
-    c = unpack_commands(commands[pos])
-    levels = to_digits(c, N_U)                                 # (m, N) levels in the stored cell's room order
-    # room j of the stored cell is room p[j] of the cell, so room p[j] gets the level of room j
-    moved = np.empty_like(levels)
-    np.put_along_axis(moved, symmetries()[order], levels, axis=1)
-    return np.where(c < N_U ** N, to_ids(moved, N_U), N_U ** N)
