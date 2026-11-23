@@ -28,6 +28,8 @@ from concurrent.futures import ThreadPoolExecutor
 from math import gcd
 
 import numpy as np
+import numba
+from numba import njit, prange
 
 from problems.rooms import LEVELS, n
 
@@ -37,6 +39,9 @@ CHUNK = 4096              # classes per chunk when building H, to bound memory
 CHUNK_CELLS = 1 << 20     # cells per chunk when finding the classes, to bound memory
 SUFFIX = 4                # last digits of a key stored per class (2 bytes); the first digits are its bucket
 THREADS = max(1, int(os.environ.get("SYMBOLIC_THREADS", os.cpu_count() or 1))-1)   # chunks run at once; 1 = no threads
+SPLIT = 5                 # digits of the prefixes handed to the threads
+WAVE_PER_THREAD = 8       # prefixes run at once per thread; their buffers are the only temporary memory
+CHUNK_KEYS = 1 << 18      # keys per chunk when computing their values, to bound memory (replaces CHUNK_CELLS here)
 
 
 def to_digits(ids, base):
@@ -96,29 +101,18 @@ def canonical(ids):
     return rep, order
 
 
-def candidate_chunks():
-    """(first digit, start) of every chunk of candidates, in increasing id order.
-
-    A stored cell starts with its smallest digit, so the only candidates are the cells whose other digits
-    are >= their first digit: sum over d of (n - d)^(N-1) cells instead of n^N.
-    """
-    return [(first, start) for first in range(n) for start in range(0, (n - first) ** (N - 1), CHUNK_CELLS)]
-
-
-def stored_cells(first, start):
-    """Stored cells among candidates number start .. start + CHUNK_CELLS - 1 with this first digit, sorted."""
-    base = n - first                                       # rooms 2..N take the digits first .. n-1
-    j = np.arange(start, min(start + CHUNK_CELLS, base ** (N - 1)))
-    rest = j[:, None] // base ** np.arange(N - 2, -1, -1) % base + first   # (m, N-1), increasing with j
-    ids = first * n ** (N - 1) + rest @ n ** np.arange(N - 2, -1, -1)
-    return ids[canonical(ids)[0] == ids]
-
-
 def classes():
-    """(K,) sorted ids of the smallest cell of every class: the cells H is stored for."""
-    # the chunks are independent; map returns them in order, so the result stays sorted
-    with ThreadPoolExecutor(THREADS) as pool:
-        return np.concatenate(list(pool.map(lambda task: stored_cells(*task), candidate_chunks())))
+    """(K,) sorted ids of the smallest cell of every class: the cells H is stored for.
+
+    Rebuilt from the keys of class_keys(): id = bucket * n^S + suffix. Meant for small N (tests, the
+    maximal controller); at N = 11 the 4.5e9 ids would take 36 GB, so use the keys there.
+    """
+    starts, suffix = class_keys()
+    ids = np.empty(len(suffix), dtype=np.int64)
+    for lo in range(0, len(suffix), CHUNK_KEYS):          # by chunks: no big temporary array
+        hi = min(lo + CHUNK_KEYS, len(suffix))
+        ids[lo:hi] = key_ids(starts, suffix, lo, hi)
+    return ids
 
 
 def class_count():
@@ -128,6 +122,161 @@ def class_count():
     palindromes = n ** ((N + 1) // 2) if N % 2 else (n + 1) * n ** (N // 2) // 2           # fixed by reversals
     return (necklaces + palindromes) // 2
 
+
+@njit
+def check_rev(a, t, i):
+    """Compare a[i+1 .. t] with its reversal: 0 = smaller, 1 = equal, -1 = larger."""
+    for j in range(i + 1, (t + 1) // 2 + 1):
+        if a[j] < a[t - j + 1]:
+            return 0
+        if a[j] > a[t - j + 1]:
+            return -1
+    return 1
+
+
+@njit
+def gen(a, t, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S):
+    """Sawada's GenBracelets. a[1 .. t-1] is the prefix; p, r, u, v, RS are the algorithm's state.
+
+    stop: when t == stop, the state is saved in st_a / st_par instead of going on (used to split the work).
+    count[0]: classes found. fill: also write their last S digits in suffix[base + ...] and count their bucket.
+    """
+    if t == stop:
+        i = st_n[0]
+        st_a[i, :] = a
+        st_par[i, 0], st_par[i, 1], st_par[i, 2], st_par[i, 3], st_par[i, 4] = p, r, u, v, RS
+        st_n[0] = i + 1
+        return
+    if t - 1 > (n - r) // 2 + r:
+        if a[t - 1] > a[n - t + 2 + r]:
+            RS = False
+        elif a[t - 1] < a[n - t + 2 + r]:
+            RS = True
+    if t > n:
+        if (not RS) and n % p == 0:                 # a bracelet: one class
+            if fill:
+                low = 0
+                for i in range(n - S + 1, n + 1):   # last S digits
+                    low = low * k + a[i]
+                bucket = 0
+                for i in range(1, n - S + 1):       # first n - S digits
+                    bucket = bucket * k + a[i]
+                suffix[base + count[0]] = low
+                bucket_count[bucket + 1] += 1
+            count[0] += 1
+        return
+    a[t] = a[t - p]
+    if a[t] == a[1]:
+        v += 1
+    else:
+        v = 0
+    if u == t - 1 and a[t - 1] == a[1]:
+        u += 1
+    if t == n and u != n and a[n] == a[1]:
+        pass
+    elif u == v:
+        rev = check_rev(a, t, u)
+        if rev == 0:
+            gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+        elif rev == 1:
+            gen(a, t + 1, p, t, u, v, False, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+    else:
+        gen(a, t + 1, p, r, u, v, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+    if u == t:
+        u -= 1
+    for j in range(a[t - p] + 1, k):
+        a[t] = j
+        if t == 1:
+            gen(a, t + 1, t, r, 1, 1, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+        else:
+            gen(a, t + 1, t, r, u, 0, RS, n, k, stop, st_a, st_par, st_n, count, fill, base, suffix, bucket_count, S)
+
+
+@njit
+def prefixes(n, k, split):
+    """States of the algorithm after the first `split` digits, in increasing order of prefix."""
+    st_a = np.zeros((k ** split + 1, n + 2), dtype=np.int64)
+    st_par = np.zeros((k ** split + 1, 5), dtype=np.int64)
+    st_n = np.zeros(1, dtype=np.int64)
+    a = np.zeros(n + 2, dtype=np.int64)
+    nothing = np.zeros(1, dtype=np.int64)
+    gen(a, 1, 1, 1, 0, 0, False, n, k, split + 1, st_a, st_par, st_n, nothing, False, 0,
+        np.zeros(1, dtype=np.uint16), nothing, 0)
+    return st_a[:st_n[0]], st_par[:st_n[0]]
+
+
+@njit(parallel=True)
+def run_wave(n, k, split, st_a, st_par, first, last, cap, buf, counts, starts, S):
+    """Finish prefixes first .. last-1 on the threads, each into its own slot of buf (slot j = prefix first+j).
+
+    counts[j]: classes found under that prefix. Their last S digits are in buf[j*cap : j*cap + counts[j]].
+    The class count of each bucket goes straight into starts (shifted by one): a bucket never spans two
+    prefixes (split <= n - S), so the threads never write the same entry.
+    """
+    for j in prange(last - first):
+        i = first + np.int64(j)
+        a = st_a[i].copy()
+        count = np.zeros(1, dtype=np.int64)
+        unused_a = np.zeros((1, n + 2), dtype=np.int64)
+        unused_par = np.zeros((1, 5), dtype=np.int64)
+        unused_n = np.zeros(1, dtype=np.int64)
+        gen(a, split + 1, st_par[i, 0], st_par[i, 1], st_par[i, 2], st_par[i, 3], st_par[i, 4] != 0, n, k, -1,
+            unused_a, unused_par, unused_n, count, True, np.int64(j) * cap, buf, starts, S)
+        counts[j] = count[0]
+
+
+@njit(parallel=True)
+def copy_wave(buf, counts, cap, pos, suffix):
+    """Copy the slots of one wave into suffix, in prefix order, from position pos. Returns the next position."""
+    m = len(counts)
+    offsets = np.empty(m, dtype=np.int64)
+    end = pos
+    for j in range(m):
+        offsets[j] = end
+        end += counts[j]
+    for j in prange(m):
+        j = np.int64(j)
+        suffix[offsets[j]:offsets[j] + counts[j]] = buf[j * cap:j * cap + counts[j]]
+    return end
+
+
+def class_keys():
+    """Keys of every class, in buckets, found in one pass (Sawada's bracelet algorithm).
+
+    The prefixes are finished by waves on the threads. Each prefix writes into its own slot of a small
+    buffer; after the wave the slots are copied into the final array in prefix order, so the keys come out
+    sorted without a counting pass. A prefix holds at most n^(N-split) classes, which sizes a slot.
+
+    Returns:
+        starts: (n^(N-S) + 1,) int64; the classes of bucket b are at positions starts[b] .. starts[b+1] - 1.
+        suffix: (K,) uint16, last S = min(SUFFIX, N) digits of each class's smallest cell.
+        Same as the first two results of first_safe_table.
+    """
+    S = min(SUFFIX, N)
+    split = min(SPLIT, N - S)                              # a bucket never spans two prefixes
+    K = class_count()                                      # known in advance: the final array is never copied
+    numba.set_num_threads(min(THREADS, numba.config.NUMBA_NUM_THREADS))
+    st_a, st_par = prefixes(N, n, split)
+    cap = n ** (N - split)                                 # classes under one prefix <= its cells
+    wave = WAVE_PER_THREAD * numba.get_num_threads()
+    buf = np.empty(min(wave, len(st_a)) * cap, dtype=np.uint16)
+    counts = np.empty(min(wave, len(st_a)), dtype=np.int64)
+    starts = np.zeros(n ** (N - S) + 1, dtype=np.int64)
+    suffix = np.empty(K, dtype=np.uint16)
+    pos = 0
+    chunk = numba.get_parallel_chunksize()
+    numba.set_parallel_chunksize(1)                        # prefixes differ a lot in size: hand them out one by one
+    try:
+        for first in range(0, len(st_a), wave):
+            last = min(first + wave, len(st_a))
+            run_wave(N, n, split, st_a, st_par, first, last, cap, buf, counts[:last - first], starts, S)
+            pos = copy_wave(buf, counts[:last - first], cap, pos, suffix)
+    finally:
+        numba.set_parallel_chunksize(chunk)
+    if pos != K:
+        raise RuntimeError(f"found {pos} classes, expected {K}")
+    np.cumsum(starts, out=starts)                          # starts[b] = classes in the buckets before b
+    return starts, suffix
 
 def maximal_controller(leaves, ids):
     """H(cell) for the given cells: every command that keeps every room in [LOW, HIGH] (Theorem 2).
@@ -193,8 +342,8 @@ def maximal_table(leaves):
 
     Many classes have exactly the same safe commands, so a class keeps only the number of its row (2 bytes)
     instead of the row itself (3^N bits). Two classes have the same row when their rooms have the same safe
-    sets (safe_set_words). The keys are stored in buckets as in first_safe_table. One pass over the
-    candidate chunks, on the threads.
+    sets (safe_set_words). The keys come from class_keys() (one pass of Sawada's bracelet algorithm), stored
+    in buckets as in first_safe_table; the safe-set words are then computed by chunks of keys, on the threads.
 
     Args:
         leaves: (3, n, n, n) from rooms.one_room_table().
@@ -205,39 +354,34 @@ def maximal_table(leaves):
         index: (K,) uint16, number of the row of each class.
         rows: (R, ceil(3^N / 8)) uint8, the R distinct rows of H: bit c is set when command c is safe.
     """
-    S = min(SUFFIX, N)
-    K = class_count()                                          # known in advance: no array is ever copied
+    starts, suffix = class_keys()
+    K = len(suffix)
     pattern, P = room_patterns(leaves)
-    starts = np.zeros(n ** (N - S) + 1, dtype=np.int64)
-    suffix = np.empty(K, dtype=np.uint16)
     index = np.empty(K, dtype=np.uint16)
     number_of = np.full(P ** N, -1, dtype=np.int64)            # safe-set word -> row number, -1 = not met yet
     row_cells = []                                             # one stored cell per distinct row
 
-    def chunk(task):
-        """Stored cells of one candidate chunk and their safe-set words."""
-        reps = stored_cells(*task)
+    def chunk(lo):
+        """Ids of the classes at positions lo .. lo + CHUNK_KEYS - 1 and their safe-set words."""
+        reps = key_ids(starts, suffix, lo, min(lo + CHUNK_KEYS, K))
         return reps, safe_set_words(pattern, P, reps)
 
     pos = 0
     with ThreadPoolExecutor(THREADS) as pool:
-        for reps, words in pool.map(chunk, candidate_chunks()):   # in increasing id order
+        for reps, words in pool.map(chunk, range(0, K, CHUNK_KEYS)):   # in increasing id order
             unseen = number_of[words] < 0
             if unseen.any():                                   # new rows: give them the next numbers
                 new, first = np.unique(words[unseen], return_index=True)
+                order = np.argsort(first)                      # number the new rows in order of appearance, so
+                new, first = new[order], first[order]          # the numbers do not depend on the chunk size
                 number_of[new] = len(row_cells) + np.arange(len(new))
                 row_cells.extend(reps[unseen][first].tolist())
                 if len(row_cells) > 2 ** 16:
                     raise ValueError("more than 65536 distinct rows: a row number no longer fits in 2 bytes")
-            bucket, count = np.unique(reps // n ** S, return_counts=True)
-            starts[bucket + 1] += count                        # classes per bucket, summed below
-            suffix[pos:pos + len(reps)] = reps % n ** S
             index[pos:pos + len(reps)] = number_of[words]
             pos += len(reps)
-    np.cumsum(starts, out=starts)                              # starts[b] = classes in the buckets before b
     rows = maximal_controller(leaves, np.array(row_cells, dtype=np.int64))
     return starts, suffix, index, rows
-
 
 def class_positions(starts, suffix, ids):
     """Position of the class of each cell in a table with the keys in buckets.
@@ -338,12 +482,20 @@ def classes_without_safe_command(commands):
                for start in range(0, len(commands), CHUNK_CELLS))
 
 
+def key_ids(starts, suffix, lo, hi):
+    """Ids of the classes at positions lo .. hi-1 of the keys (starts, suffix)."""
+    S = min(SUFFIX, N)
+    # bucket b holds positions starts[b] .. starts[b+1]-1; side="right" also skips the empty buckets
+    bucket = np.searchsorted(starts, np.arange(lo, hi), side="right") - 1
+    return bucket * n ** S + suffix[lo:hi]
+
+
 def first_safe_table(leaves):
     """First safe command of every class, with the keys (stored cells) stored in buckets.
 
-    The keys come out sorted, so they are grouped by their first N - S digits (the bucket) and only their
-    last S = min(SUFFIX, N) digits are kept: 2 bytes per class instead of 8. The classes are found and
-    their commands computed in one pass over the candidate chunks, on the threads.
+    The keys come from class_keys() (one pass of Sawada's algorithm): they are sorted, grouped by their first
+    N - S digits (the bucket), and only their last S = min(SUFFIX, N) digits are kept: 2 bytes per class
+    instead of 8. The command of each class is then computed by chunks of keys, on the threads.
 
     Args:
         leaves: (3, n, n, n) from rooms.one_room_table().
@@ -354,28 +506,18 @@ def first_safe_table(leaves):
         commands: (K, command_bytes()) uint8, first safe command of each stored cell packed by pack_commands
             (3^N where none is safe): 2 bytes per class up to N = 10, 3 bytes for N = 11.
     """
-    S = min(SUFFIX, N)
-    K = class_count()                                          # known in advance: no array is ever copied
-    starts = np.zeros(n ** (N - S) + 1, dtype=np.int64)
-    suffix = np.empty(K, dtype=np.uint16)
-    commands = np.empty((K, command_bytes()), dtype=np.uint8)
+    starts, suffix = class_keys()
+    commands = np.empty((len(suffix), command_bytes()), dtype=np.uint8)
 
-    def chunk(task):
-        """Stored cells of one candidate chunk and their first safe commands."""
-        reps = stored_cells(*task)
-        return reps, first_safe_command(leaves, reps)
+    def chunk(lo):
+        """Commands of the classes at positions lo .. lo + CHUNK_KEYS - 1."""
+        hi = min(lo + CHUNK_KEYS, len(suffix))
+        commands[lo:hi] = pack_commands(first_safe_command(leaves, key_ids(starts, suffix, lo, hi)))
 
-    pos = 0
+    # the chunks are independent and each writes its own rows of commands
     with ThreadPoolExecutor(THREADS) as pool:
-        for reps, first in pool.map(chunk, candidate_chunks()):   # in increasing id order
-            bucket, count = np.unique(reps // n ** S, return_counts=True)
-            starts[bucket + 1] += count                        # classes per bucket, summed below
-            suffix[pos:pos + len(reps)] = reps % n ** S
-            commands[pos:pos + len(reps)] = pack_commands(first)
-            pos += len(reps)
-    np.cumsum(starts, out=starts)                              # starts[b] = classes in the buckets before b
+        list(pool.map(chunk, range(0, len(suffix), CHUNK_KEYS)))   # list() re-raises a chunk's error
     return starts, suffix, commands
-
 
 def first_safe_lookup(table, ids):
     """First safe command of any cells, read from their class and moved back to the cell's room order.
