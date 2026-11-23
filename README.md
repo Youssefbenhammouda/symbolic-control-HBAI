@@ -23,7 +23,7 @@ The code runs on NumPy. If CuPy is installed and an NVIDIA GPU is present, it ru
 | Rooms, one command per cell (N = 11) | [rooms-maximal-safety-optimized-1-command-perCell.ipynb](rooms-maximal-safety-optimized-1-command-perCell.ipynb) | Same task, first safe command stored for one cell per class |
 | Rooms, per room (N = 2 000 000) | [rooms.ipynb](rooms.ipynb) | Same task, one table for one room |
 
-Each notebook builds the abstraction, synthesizes the controller and simulates one run. The naive rooms notebook runs through `core/` on the CPU. The other rooms notebooks are standalone (NumPy only): they use the one-room table instead of `core/`.
+Each notebook builds the abstraction, synthesizes the controller and simulates one run. The naive rooms notebook runs through `core/` on the CPU. The other rooms notebooks are standalone: they use the one-room table instead of `core/`. They run on NumPy; the two symmetry-class notebooks also use Numba to find the classes.
 
 ## Rooms: levels of optimization
 

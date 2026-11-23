@@ -1,4 +1,5 @@
 numpy>=2.0
+numba>=0.60
 matplotlib>=3.8
 notebook
 # Optional, NVIDIA GPU only: pip install cupy-cuda12x  (or cupy-cuda13x)

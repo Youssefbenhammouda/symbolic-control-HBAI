@@ -36,12 +36,12 @@ from problems.rooms import LEVELS, n
 N = 8                     # number of rooms
 N_U = len(LEVELS)         # heater levels per room
 CHUNK = 4096              # classes per chunk when building H, to bound memory
-CHUNK_CELLS = 1 << 20     # cells per chunk when finding the classes, to bound memory
+CHUNK_CELLS = 1 << 20     # classes per chunk when counting over a table, to bound memory
 SUFFIX = 4                # last digits of a key stored per class (2 bytes); the first digits are its bucket
 THREADS = max(1, int(os.environ.get("SYMBOLIC_THREADS", os.cpu_count() or 1))-1)   # chunks run at once; 1 = no threads
 SPLIT = 5                 # digits of the prefixes handed to the threads
 WAVE_PER_THREAD = 8       # prefixes run at once per thread; their buffers are the only temporary memory
-CHUNK_KEYS = 1 << 18      # keys per chunk when computing their values, to bound memory (replaces CHUNK_CELLS here)
+CHUNK_KEYS = 1 << 18      # keys per chunk when computing their values, to bound memory
 
 
 def to_digits(ids, base):
@@ -255,7 +255,7 @@ def class_keys():
     S = min(SUFFIX, N)
     split = min(SPLIT, N - S)                              # a bucket never spans two prefixes
     K = class_count()                                      # known in advance: the final array is never copied
-    numba.set_num_threads(min(THREADS, numba.config.NUMBA_NUM_THREADS))
+    numba.set_num_threads(min(THREADS, numba.get_num_threads()))
     st_a, st_par = prefixes(N, n, split)
     cap = n ** (N - split)                                 # classes under one prefix <= its cells
     wave = WAVE_PER_THREAD * numba.get_num_threads()
@@ -277,6 +277,7 @@ def class_keys():
         raise RuntimeError(f"found {pos} classes, expected {K}")
     np.cumsum(starts, out=starts)                          # starts[b] = classes in the buckets before b
     return starts, suffix
+
 
 def maximal_controller(leaves, ids):
     """H(cell) for the given cells: every command that keeps every room in [LOW, HIGH] (Theorem 2).
@@ -322,19 +323,65 @@ def room_patterns(leaves):
     return pattern.reshape(code.shape).astype(np.uint8), len(values)
 
 
-def safe_set_words(pattern, P, ids):
-    """The safe sets of the N rooms of each cell, as one number. Cells with the same number have the same H.
+@njit(parallel=True)
+def bucket_words(starts, suffix, pattern, P, N, n, S, b0, b1):
+    """Safe-set word of every class of the buckets b0 .. b1-1, on the threads.
+
+    The word of a class is the safe sets of its N rooms read as one number in base P: classes with the same
+    word have the same H. The cell of a class is the digits of its bucket followed by its last S digits.
+    Each bucket writes its own part of the result.
 
     Args:
+        starts, suffix: keys from class_keys().
         pattern, P: from room_patterns.
-        ids: (m,) cell ids.
 
     Returns:
-        (m,) int64 in 0 .. P^N - 1.
+        (starts[b1] - starts[b0],) uint32 in 0 .. P^N - 1, in the order of the classes.
     """
-    cells = to_digits(ids, n)                                  # (m, N) cell index of each room
-    left, right = np.roll(cells, 1, axis=1), np.roll(cells, -1, axis=1)   # room N is next to room 1
-    return to_ids(pattern[left, cells, right], P)
+    words = np.empty(starts[b1] - starts[b0], dtype=np.uint32)
+    for j in prange(b1 - b0):
+        b = b0 + np.int64(j)
+        cells = np.empty(N, dtype=np.int64)                    # cell index of each room
+        rest = b
+        for i in range(N - S - 1, -1, -1):                     # first N - S digits: the bucket
+            cells[i] = rest % n
+            rest //= n
+        for pos in range(starts[b], starts[b + 1]):
+            rest = np.int64(suffix[pos])
+            for i in range(N - 1, N - S - 1, -1):              # last S digits
+                cells[i] = rest % n
+                rest //= n
+            word = 0
+            for i in range(N):                                 # room N is next to room 1
+                word = word * P + pattern[cells[i - 1], cells[i], cells[(i + 1) % N]]
+            words[pos - starts[b0]] = word
+    return words
+
+
+@njit
+def number_rows(words, number_of, first, n_rows, pos, index):
+    """Row number of the classes at positions pos .. pos + len(words) - 1, written in index.
+
+    A word met for the first time gets the next row number, so the rows are numbered in order of appearance.
+
+    Args:
+        words: from bucket_words.
+        number_of: (P^N,) row number of each word, -1 = not met yet. Updated.
+        first: (P^N,) first[row] = position of the first class of the row. Updated.
+        n_rows: number of rows so far.
+
+    Returns:
+        The number of rows after these classes.
+    """
+    for j in range(len(words)):
+        row = number_of[words[j]]
+        if row < 0:
+            row = n_rows
+            number_of[words[j]] = row
+            first[row] = pos + j
+            n_rows += 1
+        index[pos + j] = row
+    return n_rows
 
 
 def maximal_table(leaves):
@@ -342,8 +389,9 @@ def maximal_table(leaves):
 
     Many classes have exactly the same safe commands, so a class keeps only the number of its row (2 bytes)
     instead of the row itself (3^N bits). Two classes have the same row when their rooms have the same safe
-    sets (safe_set_words). The keys come from class_keys() (one pass of Sawada's bracelet algorithm), stored
-    in buckets as in first_safe_table; the safe-set words are then computed by chunks of keys, on the threads.
+    sets (bucket_words). The keys come from class_keys() (one pass of Sawada's bracelet algorithm), stored
+    in buckets as in first_safe_table. The classes are then taken by chunks of buckets, in compiled code:
+    bucket_words computes their safe-set words on the threads and number_rows gives them their row numbers.
 
     Args:
         leaves: (3, n, n, n) from rooms.one_room_table().
@@ -354,34 +402,26 @@ def maximal_table(leaves):
         index: (K,) uint16, number of the row of each class.
         rows: (R, ceil(3^N / 8)) uint8, the R distinct rows of H: bit c is set when command c is safe.
     """
+    S = min(SUFFIX, N)
     starts, suffix = class_keys()
     K = len(suffix)
     pattern, P = room_patterns(leaves)
     index = np.empty(K, dtype=np.uint16)
     number_of = np.full(P ** N, -1, dtype=np.int64)            # safe-set word -> row number, -1 = not met yet
-    row_cells = []                                             # one stored cell per distinct row
-
-    def chunk(lo):
-        """Ids of the classes at positions lo .. lo + CHUNK_KEYS - 1 and their safe-set words."""
-        reps = key_ids(starts, suffix, lo, min(lo + CHUNK_KEYS, K))
-        return reps, safe_set_words(pattern, P, reps)
-
-    pos = 0
-    with ThreadPoolExecutor(THREADS) as pool:
-        for reps, words in pool.map(chunk, range(0, K, CHUNK_KEYS)):   # in increasing id order
-            unseen = number_of[words] < 0
-            if unseen.any():                                   # new rows: give them the next numbers
-                new, first = np.unique(words[unseen], return_index=True)
-                order = np.argsort(first)                      # number the new rows in order of appearance, so
-                new, first = new[order], first[order]          # the numbers do not depend on the chunk size
-                number_of[new] = len(row_cells) + np.arange(len(new))
-                row_cells.extend(reps[unseen][first].tolist())
-                if len(row_cells) > 2 ** 16:
-                    raise ValueError("more than 65536 distinct rows: a row number no longer fits in 2 bytes")
-            index[pos:pos + len(reps)] = number_of[words]
-            pos += len(reps)
-    rows = maximal_controller(leaves, np.array(row_cells, dtype=np.int64))
+    first = np.empty(P ** N, dtype=np.int64)                   # row number -> position of its first class
+    n_rows = 0
+    # first bucket of each chunk of about CHUNK_CELLS classes, then the end of the last chunk
+    cuts = np.append(np.searchsorted(starts, np.arange(0, K, CHUNK_CELLS)), len(starts) - 1)
+    for b0, b1 in zip(cuts[:-1], cuts[1:]):                    # in increasing id order
+        words = bucket_words(starts, suffix, pattern, P, N, n, S, b0, b1)
+        n_rows = number_rows(words, number_of, first, n_rows, starts[b0], index)
+        if n_rows > 2 ** 16:
+            raise ValueError("more than 65536 distinct rows: a row number no longer fits in 2 bytes")
+    # one stored cell per distinct row: the first class that has it
+    row_cells = np.concatenate([key_ids(starts, suffix, p, p + 1) for p in first[:n_rows]])
+    rows = maximal_controller(leaves, row_cells)
     return starts, suffix, index, rows
+
 
 def class_positions(starts, suffix, ids):
     """Position of the class of each cell in a table with the keys in buckets.
@@ -518,6 +558,7 @@ def first_safe_table(leaves):
     with ThreadPoolExecutor(THREADS) as pool:
         list(pool.map(chunk, range(0, len(suffix), CHUNK_KEYS)))   # list() re-raises a chunk's error
     return starts, suffix, commands
+
 
 def first_safe_lookup(table, ids):
     """First safe command of any cells, read from their class and moved back to the cell's room order.
