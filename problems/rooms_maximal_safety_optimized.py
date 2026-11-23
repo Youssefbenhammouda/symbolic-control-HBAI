@@ -12,6 +12,8 @@ a command is one heater level per room, so there are 3^N commands.
    Rotating the ring or reversing it maps H(cell) to H(moved cell), with the commands moved the same way:
    every room has the same f, and f is symmetric in T_{i-1} and T_{i+1}. So H is stored only for the
    smallest cell of each class, about n^N / (2N) cells instead of n^N.
+   Many classes have exactly the same row of safe commands, so maximal_table stores each distinct row once
+   and, per class, only the number of its row (2 bytes instead of 3^N bits).
 4. One command per cell (rooms-maximal-safety-optimized-1-command-perCell.ipynb): first_safe_command scans
    the commands in id order and stops at the first safe one; first_safe_table stores it for every class
    (packed: 2 bytes per class up to N = 10, 3 bytes for N = 11), with the keys in buckets (2 bytes per key);
@@ -159,23 +161,127 @@ def maximal_controller(leaves, ids):
     return H
 
 
-def safe_commands(H, reps, ids):
-    """H(cell) for any cells, read from the row of their class.
+def room_patterns(leaves):
+    """Safe set of one room for every (left, own, right) triple, as a small number.
+
+    Returns:
+        pattern: (n, n, n) uint8, pattern[left, own, right] in 0 .. P-1; the same number means the same safe levels.
+        P: number of different safe sets of a room.
+    """
+    code = (~leaves * 2 ** np.arange(N_U)[:, None, None, None]).sum(axis=0)   # bit k set = level k is safe
+    values, pattern = np.unique(code, return_inverse=True)
+    return pattern.reshape(code.shape).astype(np.uint8), len(values)
+
+
+def safe_set_words(pattern, P, ids):
+    """The safe sets of the N rooms of each cell, as one number. Cells with the same number have the same H.
 
     Args:
-        H, reps: maximal_controller(leaves, reps) and reps = classes().
+        pattern, P: from room_patterns.
         ids: (m,) cell ids.
+
+    Returns:
+        (m,) int64 in 0 .. P^N - 1.
+    """
+    cells = to_digits(ids, n)                                  # (m, N) cell index of each room
+    left, right = np.roll(cells, 1, axis=1), np.roll(cells, -1, axis=1)   # room N is next to room 1
+    return to_ids(pattern[left, cells, right], P)
+
+
+def maximal_table(leaves):
+    """Maximal safety controller: each distinct row of safe commands stored once, and its number per class.
+
+    Many classes have exactly the same safe commands, so a class keeps only the number of its row (2 bytes)
+    instead of the row itself (3^N bits). Two classes have the same row when their rooms have the same safe
+    sets (safe_set_words). The keys are stored in buckets as in first_safe_table. One pass over the
+    candidate chunks, on the threads.
+
+    Args:
+        leaves: (3, n, n, n) from rooms.one_room_table().
+
+    Returns:
+        starts: (n^(N-S) + 1,) int64; the classes of bucket b are at positions starts[b] .. starts[b+1] - 1.
+        suffix: (K,) uint16, last S = min(SUFFIX, N) digits of each stored cell.
+        index: (K,) uint16, number of the row of each class.
+        rows: (R, ceil(3^N / 8)) uint8, the R distinct rows of H: bit c is set when command c is safe.
+    """
+    S = min(SUFFIX, N)
+    K = class_count()                                          # known in advance: no array is ever copied
+    pattern, P = room_patterns(leaves)
+    starts = np.zeros(n ** (N - S) + 1, dtype=np.int64)
+    suffix = np.empty(K, dtype=np.uint16)
+    index = np.empty(K, dtype=np.uint16)
+    number_of = np.full(P ** N, -1, dtype=np.int64)            # safe-set word -> row number, -1 = not met yet
+    row_cells = []                                             # one stored cell per distinct row
+
+    def chunk(task):
+        """Stored cells of one candidate chunk and their safe-set words."""
+        reps = stored_cells(*task)
+        return reps, safe_set_words(pattern, P, reps)
+
+    pos = 0
+    with ThreadPoolExecutor(THREADS) as pool:
+        for reps, words in pool.map(chunk, candidate_chunks()):   # in increasing id order
+            unseen = number_of[words] < 0
+            if unseen.any():                                   # new rows: give them the next numbers
+                new, first = np.unique(words[unseen], return_index=True)
+                number_of[new] = len(row_cells) + np.arange(len(new))
+                row_cells.extend(reps[unseen][first].tolist())
+                if len(row_cells) > 2 ** 16:
+                    raise ValueError("more than 65536 distinct rows: a row number no longer fits in 2 bytes")
+            bucket, count = np.unique(reps // n ** S, return_counts=True)
+            starts[bucket + 1] += count                        # classes per bucket, summed below
+            suffix[pos:pos + len(reps)] = reps % n ** S
+            index[pos:pos + len(reps)] = number_of[words]
+            pos += len(reps)
+    np.cumsum(starts, out=starts)                              # starts[b] = classes in the buckets before b
+    rows = maximal_controller(leaves, np.array(row_cells, dtype=np.int64))
+    return starts, suffix, index, rows
+
+
+def class_positions(starts, suffix, ids):
+    """Position of the class of each cell in a table with the keys in buckets.
+
+    Args:
+        starts, suffix: from maximal_table or first_safe_table.
+        ids: (m,) cell ids.
+
+    Returns:
+        pos: (m,) position of the class in suffix and in the arrays stored beside it.
+        order: (m,) row p of symmetries(): the stored cell has the digits cell_digits[p].
+    """
+    S = min(SUFFIX, N)
+    rep, order = canonical(ids)
+    # the bucket gives the range of positions, then a binary search of the last S digits inside it
+    pos = [starts[b] + np.searchsorted(suffix[starts[b]:starts[b + 1]], low)
+           for b, low in zip(rep // n ** S, rep % n ** S)]
+    return np.array(pos, dtype=np.int64), order
+
+
+def safe_commands(table, ids):
+    """H(cell) for any cells: the row of their class, with the commands moved back to the cell's room order.
+
+    Args:
+        table: (starts, suffix, index, rows) from maximal_table.
+        ids: (m,) cell ids, a few at a time: the result holds 3^N values per cell.
 
     Returns:
         (m, 3^N) bool, True when the command is safe in the cell.
     """
-    rep, order = canonical(ids)
-    rows = np.unpackbits(H[np.searchsorted(reps, rep)], axis=1, count=N_U ** N).astype(bool)
-    # rep is the cell with its rooms reordered by p, so command d is safe in the cell
-    # when d reordered by p is safe in rep
+    starts, suffix, index, rows = table
+    pos, order = class_positions(starts, suffix, ids)
+    safe = np.unpackbits(rows[index[pos]], axis=1, count=N_U ** N).astype(bool)
+    # the stored cell is the cell with its rooms reordered by p, so command d is safe in the cell
+    # when d reordered by p is safe in the stored cell
     levels = to_digits(np.arange(N_U ** N), N_U)
-    moved = np.stack([to_ids(levels[:, p], N_U) for p in symmetries()])   # (2N, C) id of each reordered command
-    return np.take_along_axis(rows, moved[order], axis=1)
+    moved = np.stack([to_ids(levels[:, p], N_U) for p in symmetries()[order]])   # (m, C) id of each reordered command
+    return np.take_along_axis(safe, moved, axis=1)
+
+
+def classes_per_row(index, n_rows):
+    """(n_rows,) number of classes that use each row, counted by chunks: no big temporary array."""
+    return sum(np.bincount(index[start:start + CHUNK_CELLS], minlength=n_rows)
+               for start in range(0, len(index), CHUNK_CELLS))
 
 
 def first_safe_command(leaves, ids):
@@ -282,12 +388,8 @@ def first_safe_lookup(table, ids):
         (m,) command ids, 3^N where none is safe.
     """
     starts, suffix, commands = table
-    S = min(SUFFIX, N)
-    rep, order = canonical(ids)
-    # the bucket gives the range of positions, then a binary search of the last S digits inside it
-    rows = [starts[b] + np.searchsorted(suffix[starts[b]:starts[b + 1]], low)
-            for b, low in zip(rep // n ** S, rep % n ** S)]
-    c = unpack_commands(commands[rows])
+    pos, order = class_positions(starts, suffix, ids)
+    c = unpack_commands(commands[pos])
     levels = to_digits(c, N_U)                                 # (m, N) levels in the stored cell's room order
     # room j of the stored cell is room p[j] of the cell, so room p[j] gets the level of room j
     moved = np.empty_like(levels)
