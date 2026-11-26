@@ -22,7 +22,7 @@ The code runs on NumPy. If CuPy is installed and an NVIDIA GPU is present, it ru
 | Rooms, maximal controller per symmetry class (N = 11) | [rooms-maximal-safety-optimized.ipynb](rooms-maximal-safety-optimized.ipynb) | Same task, all the safe commands of one cell per class of rotations and reversals, each distinct row stored once |
 | Rooms, per room (N = 2 000 000) | [rooms.ipynb](rooms.ipynb) | Same task, one table for one room |
 
-Each notebook builds the abstraction, synthesizes the controller and simulates one run. The naive rooms notebook runs through `core/` on the CPU. The other rooms notebooks are standalone: they use the one-room table instead of `core/`. They run on NumPy; the symmetry-class notebook also uses Numba to find the classes and number their rows.
+Each notebook builds the abstraction, computes the winning domain and the maximal safety controller (all the safe commands of every state), and simulates one run. The reported time covers the abstraction, the winning domain and the controller; choosing one command is left to the simulation. The naive rooms notebook runs through `core/` on the CPU. The other rooms notebooks are standalone: they use the one-room table instead of `core/`. They run on NumPy; the symmetry-class notebook also uses Numba to find the classes and number their rows.
 
 ## Rooms: levels of optimization
 
@@ -40,7 +40,7 @@ The maximal safety controller (Theorem 2) is `H(cell)` = every command whose suc
 What each level removes:
 
 1. **Naive to symmetry classes.** A command keeps the ring safe exactly when it keeps every room safe, so the one-room table replaces the abstraction of the full grid. Rotating or reversing the ring moves the safe commands the same way, so a class of up to 2N cells shares one row of `H`. This saves a factor of at most 2N. The classes are found directly by Sawada's bracelet algorithm, compiled with Numba. Many classes also have exactly the same row, so each distinct row is stored once and a class keeps only the number of its row (2 bytes instead of 3^N bits). The sorted keys are grouped in buckets by their first digits, so each key keeps only its last 4 digits (2 bytes instead of 8). N = 11, measured: 4 545 954 550 classes, 6 276 distinct rows, 9.1 GB of keys + 9.1 GB of row numbers + 139 MB of rows instead of 100.7 TB, synthesis 144.1 s, peak 19.9 GB, every state controllable.
-2. **To per room.** `H(cell)` is the product of one set per room: the safe levels for that room's (left, own, right) triple. So `H` never needs a row per cell; the one-room table holds it for every N. [rooms.ipynb](rooms.ipynb) then picks the first safe level of each room (`rooms.controller`); any other level of `~leaves` is also safe.
+2. **To per room.** `H(cell)` is the product of one set per room: the safe levels for that room's (left, own, right) triple. So `H` never needs a row per cell; the one-room table holds it for every N. `rooms.controller` stores all the safe levels of each triple and `rooms.commands` reads them for a cell of the ring; the simulation of [rooms.ipynb](rooms.ipynb) applies the lowest one.
 
 The three levels give the same share of safe (cell, command) pairs for N = 5: 79.49 %.
 
@@ -57,4 +57,4 @@ The three levels give the same share of safe (cell, command) pairs for N = 5: 79
 | `problems/robot.py` | Robot dynamics, regions, task automaton |
 | `problems/rooms_naive.py` | Rooms as a grid problem for `core/`: 10^N cells, 3^N commands |
 | `problems/rooms_maximal_safety_optimized.py` | Rooms: symmetry classes (Sawada's algorithm, Numba), maximal controller (distinct rows + row number per class) and its lookup |
-| `problems/rooms.py` | Rooms dynamics, one-room table, safety controller |
+| `problems/rooms.py` | Rooms dynamics, one-room table, winning domain, maximal safety controller per room |

@@ -2,10 +2,13 @@
 
 f is non-decreasing in every temperature, so one room's next cells come from the lowest and highest
 corners of its (left, own, right) cells. One table of 3 x n^3 entries covers every N.
+
+Each room has its own heater, so the maximal safety controller is one set of safe levels per room:
+controller() stores it per (left, own, right) triple and commands() reads it for a cell of the ring.
 """
 import numpy as np
 
-N = 100_000_000                    # number of rooms
+N = 2<<31             # number of rooms
 T_E = -1.0                # outside temperature
 T_H = 50.0                # heater temperature
 ALPHA = 0.45              # heat exchange between neighbouring rooms
@@ -18,8 +21,8 @@ n = 10                    # cells per room
 WIDTH = (HIGH - LOW) / n  # 0.5 degree per cell
 MARGIN = 1e-9             # outward widening of boxes before indexing
 
-SMALL = np.uint8          # cell and heater level indices: 1 byte per room instead of 8
-assert n <= 256 and len(LEVELS) <= 256, "indices no longer fit in SMALL"
+SMALL = np.uint8          # cell indices and safe-level bits: 1 byte per room instead of 8
+assert n <= 256 and len(LEVELS) <= 8, "cell indices and level bits no longer fit in SMALL"
 
 
 def f(x, u):
@@ -64,10 +67,29 @@ def one_room_table():
     return np.stack(lo), np.stack(hi), np.stack(leaves)
 
 
+def winning_domain(leaves):
+    """First iteration of Algorithm 1, one room at a time.
+
+    Returns:
+        (n, n, n) bool: win[left, own, right] is True when some heater level keeps the room in [LOW, HIGH].
+
+    Each room has its own heater, so a cell of the ring keeps a safe command exactly when every room has a
+    safe level. When win is all True no cell is removed: the fixed point is reached at the first iteration
+    and the winning domain is every cell of [LOW, HIGH]^N.
+    """
+    return ~leaves.all(axis=0)
+
+
 def controller(leaves):
-    """Safety controller: h[left, own, right] = first heater level index that keeps the room in [LOW, HIGH]."""
-    assert not leaves.all(axis=0).any(), "some cell triple has no safe heater level"
-    return np.argmin(leaves, axis=0).astype(SMALL)
+    """Maximal safety controller: h[left, own, right] = every heater level that keeps the room in [LOW, HIGH].
+
+    The safe levels are stored as bits: bit k of h is set when LEVELS[k] is safe. For LEVELS = [0, 0.3, 0.6],
+    h = 6 (binary 110) means 0.3 and 0.6. A command of the ring is safe exactly when every room gets one of
+    its safe levels, so h holds every safe command of every cell, for any N.
+    """
+    assert winning_domain(leaves).all(), "some cell triple has no safe heater level: the winning domain is smaller"
+    shifts = np.arange(len(LEVELS), dtype=SMALL)[:, None, None, None]   # bit k for level k
+    return np.bitwise_or.reduce((~leaves).astype(SMALL) << shifts, axis=0)
 
 
 def to_cells(x):
@@ -79,8 +101,11 @@ def to_cells(x):
     return cells.astype(SMALL)
 
 
-def command(h, cells):
-    """Heater level index of every room. cells: (..., N) cell indices."""
+def commands(h, cells):
+    """All the safe commands of a cell: the safe heater levels of every room, as bits (see controller).
+
+    cells: (..., N) cell indices. Returns (..., N): any choice of one safe level per room is a safe command.
+    """
     out = np.empty(cells.shape, h.dtype)
     # interior rooms: left, own and right are views of cells, no copy
     out[..., 1:-1] = h[cells[..., :-2], cells[..., 1:-1], cells[..., 2:]]
@@ -88,6 +113,3 @@ def command(h, cells):
     out[..., 0] = h[cells[..., -1], cells[..., 0], cells[..., 1]]
     out[..., -1] = h[cells[..., -2], cells[..., -1], cells[..., 0]]
     return out
-    right = np.roll(cells, -1, axis=-1)
-    left = np.roll(cells, 1, axis=-1)
-    return h[left, cells, right]
