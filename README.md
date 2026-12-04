@@ -1,60 +1,44 @@
 # Symbolic control
 
-Symbolic controllers built on a grid abstraction, with safety and reachability synthesis (Girard, Meyer & Saoud 2024).
+Symbolic controllers for two problems of Girard, Meyer & Saoud (2024): a robot that must reach a goal, and a ring of N rooms that must stay between 17 and 22 °C.
 
 ## Setup
 
-Python 3.10 or newer. From this folder:
+```
+conda create -n symbolic-control python=3.12
+conda activate symbolic-control
+pip install -r requirements.txt
+```
+
+Optional, NVIDIA GPU only: `pip install cupy-cuda12x`. The robot then runs on the GPU; without it everything runs on NumPy.
+
+## Run
 
 ```
-pip install -r requirements.txt
 jupyter notebook
 ```
 
-The code runs on NumPy. If CuPy is installed and an NVIDIA GPU is present, it runs on the GPU instead. Set `FORCE_CPU=1` to force NumPy.
+Open a notebook and run all its cells. Every notebook has the same four parts: abstraction, controller, simulation, summary.
 
-## Problems
-
-| Problem | Notebook | Task |
+| Notebook | Problem | Result |
 |---|---|---|
-| Robot (unicycle, 3 states) | [robot.ipynb](robot.ipynb) | Reach R1 or R2, then R3, never touch R4 |
-| Rooms, the naive way (N = 5) | [rooms-naive.ipynb](rooms-naive.ipynb) | Keep every room in [17, 22] °C forever, on the full grid of 10^N cells |
-| Rooms, maximal controller per symmetry class (N = 11) | [rooms-maximal-safety-optimized.ipynb](rooms-maximal-safety-optimized.ipynb) | Same task, all the safe commands of one cell per class of rotations and reversals, each distinct row stored once |
-| Rooms, per room (N = 2 000 000) | [rooms.ipynb](rooms.ipynb) | Same task, one table for one room |
+| [robot.ipynb](robot.ipynb) | Robot: reach R1 or R2, then R3, never touch R4 | controller in 0.4 s on the GPU |
+| [rooms-naive.ipynb](rooms-naive.ipynb) | Rooms, naive version | N = 5 in 21.5 s, 4.4 GB |
+| [rooms-maximal-safety-optimized.ipynb](rooms-maximal-safety-optimized.ipynb) | Rooms, optimized version | N = 11 in 124 s, 19.9 GB |
+| [rooms.ipynb](rooms.ipynb) | Rooms, on-demand version | N = 268 435 456, controller in under 1 ms |
 
-Each notebook builds the abstraction, computes the winning domain and the maximal safety controller (all the safe commands of every state), and simulates one run. The reported time covers the abstraction, the winning domain and the controller; choosing one command is left to the simulation. The naive rooms notebook runs through `core/` on the CPU. The other rooms notebooks are standalone: they use the one-room table instead of `core/`. They run on NumPy; the symmetry-class notebook also uses Numba to find the classes and number their rows.
+The three rooms versions are explained in [VERSIONS.md](VERSIONS.md).
 
-## Rooms: levels of optimization
-
-The maximal safety controller (Theorem 2) is `H(cell)` = every command whose successors stay in the safety domain. The three rooms notebooks compute the same `H` and store it in three ways.
-
-| | 1. Naive | 2. Symmetry classes | 3. Per room |
-|---|---|---|---|
-| Notebook | [rooms-naive](rooms-naive.ipynb) | [rooms-maximal-safety-optimized](rooms-maximal-safety-optimized.ipynb) | [rooms](rooms.ipynb) |
-| Abstraction | full grid through `core/`: 10^N cells x 3^N commands | one-room table: 3 x 10^3 entries | one-room table |
-| Safety domain | Algorithm 1 (stops after one iteration) | every cell, proved from the table | every cell, proved from the table |
-| Controller | `H` for every cell: 10^N rows of 3^N bits | `H` for one cell per class, about 10^N / (2N) classes: each distinct row of 3^N bits stored once, a row number per class (2 bytes), keys in buckets (2 bytes) | `H` = `~leaves`, 3 x 10^3 bits |
-| Size, N = 5 | 3.0 MB | 0.02 MB of row numbers + 0.02 MB of keys + 40 rows (1.2 kB) | 3000 bits |
-| Largest N run | 5 (14.4 s + 4.0 s, 4.4 GB) | 11 (144.1 s, peak 19.9 GB) | 2 000 000 |
-
-What each level removes:
-
-1. **Naive to symmetry classes.** A command keeps the ring safe exactly when it keeps every room safe, so the one-room table replaces the abstraction of the full grid. Rotating or reversing the ring moves the safe commands the same way, so a class of up to 2N cells shares one row of `H`. This saves a factor of at most 2N. The classes are found directly by Sawada's bracelet algorithm, compiled with Numba. Many classes also have exactly the same row, so each distinct row is stored once and a class keeps only the number of its row (2 bytes instead of 3^N bits). The sorted keys are grouped in buckets by their first digits, so each key keeps only its last 4 digits (2 bytes instead of 8). N = 11, measured: 4 545 954 550 classes, 6 276 distinct rows, 9.1 GB of keys + 9.1 GB of row numbers + 139 MB of rows instead of 100.7 TB, synthesis 144.1 s, peak 19.9 GB, every state controllable.
-2. **To per room.** `H(cell)` is the product of one set per room: the safe levels for that room's (left, own, right) triple. So `H` never needs a row per cell; the one-room table holds it for every N. `rooms.controller` stores all the safe levels of each triple and `rooms.commands` reads them for a cell of the ring; the simulation of [rooms.ipynb](rooms.ipynb) applies the lowest one.
-
-The three levels give the same share of safe (cell, command) pairs for N = 5: 79.49 %.
+The last two notebooks need a lot of memory (about 20 GB and 11 GB). To try them on a smaller machine, lower `N` at the top of `problems/rooms_maximal_safety_optimized.py` or `problems/rooms.py`.
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `backend.py` | NumPy or CuPy selection, precision |
-| `core/grid.py` | Grid, cell ids, boxes |
-| `core/reach.py` | Abstraction: reachable boxes per (command, cell) |
-| `core/synth.py` | Safety and reachability synthesis |
-| `core/product.py` | Region labels, product with the task automaton |
-| `core/sim.py` | Closed-loop simulation |
-| `problems/robot.py` | Robot dynamics, regions, task automaton |
-| `problems/rooms_naive.py` | Rooms as a grid problem for `core/`: 10^N cells, 3^N commands |
-| `problems/rooms_maximal_safety_optimized.py` | Rooms: symmetry classes (Sawada's algorithm, Numba), maximal controller (distinct rows + row number per class) and its lookup |
-| `problems/rooms.py` | Rooms dynamics, one-room table, winning domain, maximal safety controller per room |
+| `core/` | Generic code: grid, abstraction, safety and reachability synthesis, simulation |
+| `problems/robot.py` | The robot and its task |
+| `problems/rooms_naive.py` | Rooms on the generic code |
+| `problems/rooms_maximal_safety_optimized.py` | Rooms, optimized version |
+| `problems/rooms.py` | Rooms model and on-demand version |
+| `backend.py` | NumPy or CuPy |
+| `measure.py` | Time and memory of a call |

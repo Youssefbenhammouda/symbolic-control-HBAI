@@ -8,7 +8,7 @@ controller() stores it per (left, own, right) triple and commands() reads it for
 """
 import numpy as np
 
-N = 2<<31             # number of rooms
+N = 268_435_456           # number of rooms (2^28): the simulation of rooms.ipynb needs about 11 GB
 T_E = -1.0                # outside temperature
 T_H = 50.0                # heater temperature
 ALPHA = 0.45              # heat exchange between neighbouring rooms

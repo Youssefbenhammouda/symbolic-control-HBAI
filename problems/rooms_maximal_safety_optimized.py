@@ -6,8 +6,8 @@ a command is one heater level per room, so there are 3^N commands.
 
 1. Abstraction: the one-room table of problems/rooms.py. A command keeps the ring in [LOW, HIGH] when it
    keeps every room in it.
-2. Safety domain: every cell, because every (left, own, right) triple has a safe level (rooms.ipynb,
-   section 4). Algorithm 1 would stop after its first iteration, so it is not run.
+2. Safety domain: every cell, because every (left, own, right) triple has a safe level
+   (rooms.winning_domain). Algorithm 1 would stop after its first iteration, so it is not run.
 3. Controller: H(cell) = every safe command (Theorem 2), the maximal safety controller.
    Rotating the ring or reversing it maps H(cell) to H(moved cell), with the commands moved the same way:
    every room has the same f, and f is symmetric in T_{i-1} and T_{i+1}. So H is stored only for the
@@ -30,7 +30,7 @@ from numba import njit, prange
 
 from problems.rooms import LEVELS, n
 
-N = 8                     # number of rooms
+N = 11                    # number of rooms; the table of N = 11 needs about 20 GB of RAM
 N_U = len(LEVELS)         # heater levels per room
 CHUNK = 4096              # classes per chunk when building H, to bound memory
 CHUNK_CELLS = 1 << 20     # classes per chunk when counting over a table, to bound memory
