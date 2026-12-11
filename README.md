@@ -1,5 +1,7 @@
 # Symbolic control
 
+**Report:** [N-rooms-report.pdf](N-rooms-report.pdf), *Symbolic Control of a Ring of N Rooms: One Maximal Safety Controller, Three Implementations* (8 pages).
+
 Symbolic controllers for two problems of Girard, Meyer & Saoud (2024): a robot that must reach a goal, and a ring of N rooms that must stay between 17 and 22 °C.
 
 ## Setup
@@ -10,7 +12,15 @@ conda activate symbolic-control
 pip install -r requirements.txt
 ```
 
-Optional, NVIDIA GPU only: `pip install cupy-cuda12x`. The robot then runs on the GPU; without it everything runs on NumPy.
+### Optional: NVIDIA GPU
+
+If you have an NVIDIA GPU, install CuPy so the robot runs on the GPU:
+
+```
+pip install cupy-cuda12x
+```
+
+Without it, everything runs on NumPy.
 
 ## Run
 
