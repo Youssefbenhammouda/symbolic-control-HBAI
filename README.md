@@ -1,6 +1,7 @@
 # Symbolic control
 
-**Report:** [N-rooms-report.pdf](N-rooms-report.pdf), *Symbolic Control of a Ring of N Rooms: One Maximal Safety Controller, Three Implementations* (8 pages).
+- [Report (PDF)](docs/N-rooms-report.pdf) — *Symbolic Control of a Ring of N Rooms: One Maximal Safety Controller, Three Implementations* (8 pages)
+- [Presentation (HTML)](docs/Symbolic%20Control%20Robot%20and%20N%20Rooms%20Presentation.html) — *Symbolic Control Robot and N Rooms*
 
 Symbolic controllers for two problems of Girard, Meyer & Saoud (2024): a robot that must reach a goal, and a ring of N rooms that must stay between 17 and 22 °C.
 
